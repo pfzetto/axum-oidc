@@ -144,6 +144,8 @@ pub struct OidcClient<AC: AdditionalClaims> {
     auth_context_class: Option<AuthenticationContextClass>,
     untrusted_audiences: Vec<Audience>,
     state_generator: StateGenerator,
+    /// Shared by all clones, so concurrent requests refresh a token only once.
+    refresh_coalescer: Arc<middleware::RefreshCoalescer<AC>>,
 }
 
 impl<AC: AdditionalClaims> OidcClient<AC> {
@@ -243,7 +245,7 @@ struct AuthenticatedOidcSession<AC: AdditionalClaims, GC: GenderClaim> {
     refresh_token: Option<RefreshToken>,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(bound = "AC: Serialize + DeserializeOwned")]
 struct AuthenticatedSession<AC: AdditionalClaims, GC: GenderClaim> {
     id_token: IdToken<AC>,

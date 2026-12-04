@@ -258,6 +258,7 @@ impl<AC: AdditionalClaims>
             auth_context_class: self.auth_context_class,
             untrusted_audiences: self.untrusted_audiences,
             state_generator: self.state_generator,
+            refresh_coalescer: Default::default(),
         }
     }
 }

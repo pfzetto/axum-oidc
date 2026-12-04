@@ -1,6 +1,9 @@
 use std::{
+    collections::HashMap,
     marker::PhantomData,
+    sync::{Arc, PoisonError},
     task::{Context, Poll},
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -485,7 +488,95 @@ pub(crate) async fn get_user_claims<AC: AdditionalClaims>(
         .map_err(MiddlewareError::UserInfoRetrieval)
 }
 
+/// What refreshing with one refresh token produced: new claims, session and
+/// (if rotated) refresh token, or `None` when the provider refused the token.
+type RefreshOutcome<AC> = Option<(
+    IdTokenClaims<AC, CoreGenderClaim>,
+    AuthenticatedSession<AC, CoreGenderClaim>,
+    Option<RefreshToken>,
+)>;
+
+/// How long the result of a refresh is available for other requests that
+/// still carry the already spent refresh token.
+const REFRESH_REUSE: Duration = Duration::from_secs(120);
+
+/// An async mutex: it stays locked while the refresh awaits the provider, so
+/// other requests with the same token wait for its result. futures-util keeps
+/// this runtime-agnostic.
+type RefreshSlot<AC> = Arc<futures_util::lock::Mutex<Option<RefreshOutcome<AC>>>>;
+
+/// Coalesces concurrent refreshes of the same refresh token into one.
+///
+/// With refresh token rotation (Rauthy, Keycloak, ...) a token works only once,
+/// so parallel requests that each refreshed would lose the session. Each token
+/// gets one slot: an async lock around the refresh result.
+///
+/// 1. The first request takes the lock, refreshes and stores the result (new
+///    tokens, or "refused").
+/// 2. Requests with the same token wait on the lock, then reuse that result.
+/// 3. Errors aren't stored, so the next request retries. Slots expire after
+///    [`REFRESH_REUSE`].
+///
+/// Per process only: instances behind a load balancer can still race.
+pub(crate) struct RefreshCoalescer<AC: AdditionalClaims> {
+    /// A sync mutex: held only for a quick lookup, never across an `.await`.
+    slots: std::sync::Mutex<HashMap<String, (Instant, RefreshSlot<AC>)>>,
+}
+
+impl<AC: AdditionalClaims> Default for RefreshCoalescer<AC> {
+    fn default() -> Self {
+        Self {
+            slots: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<AC: AdditionalClaims> RefreshCoalescer<AC> {
+    /// The slot for `token`, created on first use.
+    ///
+    /// Cleans up expired slots in the process.
+    fn slot(&self, token: &RefreshToken) -> RefreshSlot<AC> {
+        // A panic elsewhere can't corrupt the map in a problematic way.
+        // Worst case would be one extra refresh, so keep using a poisoned lock instead
+        // of failing every refresh.
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+
+        // Clean up expired slots
+        slots.retain(|_, (created, _)| now.duration_since(*created) < REFRESH_REUSE);
+
+        // Get existing slot or insert new one
+        slots
+            .entry(token.secret().clone())
+            .or_insert_with(|| (now, Arc::default()))
+            .1
+            .clone()
+    }
+}
+
+/// Refresh the session with `refresh_token`, at most once per token: requests
+/// arriving while a refresh with the same token runs, or shortly after it,
+/// get its result instead of trying to spend the token again.
 async fn try_refresh_token<AC: AdditionalClaims>(
+    client: &OidcClient<AC>,
+    refresh_token: &RefreshToken,
+) -> Result<RefreshOutcome<AC>, MiddlewareError> {
+    let slot = client.refresh_coalescer.slot(refresh_token);
+    let mut done = slot.lock().await;
+
+    match done.as_ref() {
+        Some(outcome) => Ok(outcome.clone()),
+        None => {
+            // Do the refresh and update the slot.
+            // Errors are not kept: the next request tries again.
+            let outcome = request_refresh(client, refresh_token).await?;
+            done.replace(outcome.clone());
+            Ok(outcome)
+        }
+    }
+}
+
+async fn request_refresh<AC: AdditionalClaims>(
     client: &OidcClient<AC>,
     refresh_token: &RefreshToken,
 ) -> Result<
@@ -572,7 +663,39 @@ fn is_refused_grant(error: &CoreErrorResponseType) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{CoreErrorResponseType, is_refused_grant, is_safe_redirect_path};
+    use std::sync::Arc;
+
+    use openidconnect::RefreshToken;
+
+    use super::{CoreErrorResponseType, RefreshCoalescer, is_refused_grant, is_safe_redirect_path};
+    use crate::EmptyAdditionalClaims;
+
+    #[test]
+    fn requests_with_the_same_refresh_token_share_one_slot() {
+        let coalescer = RefreshCoalescer::<EmptyAdditionalClaims>::default();
+        let token = RefreshToken::new("r1".to_owned());
+        let a = coalescer.slot(&token);
+        let b = coalescer.slot(&RefreshToken::new("r1".to_owned()));
+        assert!(Arc::ptr_eq(&a, &b), "same token, same slot");
+        let other = coalescer.slot(&RefreshToken::new("r2".to_owned()));
+        assert!(!Arc::ptr_eq(&a, &other), "different token, own slot");
+    }
+
+    #[test]
+    fn a_waiting_request_sees_the_result_of_the_first() {
+        let coalescer = RefreshCoalescer::<EmptyAdditionalClaims>::default();
+        let token = RefreshToken::new("r1".to_owned());
+        let first = coalescer.slot(&token);
+        let mut guard = first.try_lock().expect("first request takes the slot");
+        // A second request with the same token has to wait for the first...
+        let second = coalescer.slot(&token);
+        assert!(second.try_lock().is_none(), "second request waits");
+        // ...and then finds its result (here: refused) instead of refreshing.
+        *guard = Some(None);
+        drop(guard);
+        let seen = second.try_lock().expect("slot free again");
+        assert!(matches!(*seen, Some(None)));
+    }
 
     #[test]
     fn separates_a_refused_grant_from_a_client_fault() {
